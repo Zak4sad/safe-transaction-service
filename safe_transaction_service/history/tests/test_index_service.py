@@ -7,6 +7,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from eth_account import Account
+from hexbytes import HexBytes
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from safe_eth.eth import EthereumClient
 from safe_eth.eth.tests.ethereum_test_case import EthereumTestCaseMixin
@@ -14,6 +15,7 @@ from safe_eth.eth.utils import fast_keccak_text
 
 from ..cache import CacheSafeTxsView
 from ..models import (
+    EthereumBlock,
     EthereumTx,
     IndexingStatus,
     InternalTxDecoded,
@@ -23,6 +25,7 @@ from ..models import (
     SafeStatus,
 )
 from ..services.index_service import (
+    BlockMismatchException,
     IndexService,
     IndexServiceProvider,
     TransactionNotFoundException,
@@ -98,11 +101,78 @@ class TestIndexService(EthereumTestCaseMixin, TestCase):
         ethereum_tx = ethereum_txs[0]
         ethereum_tx.block.block_hash = fast_keccak_text("aloha")
         ethereum_tx.block.save(update_fields=["block_hash"])
+        ethereum_tx.save(update_fields=["block"])
         tx_hash = ethereum_tx.tx_hash
 
         # Uses database
         index_service.txs_create_or_update_from_tx_hashes([tx_hash])
         ethereum_tx.delete()
+
+    def test_create_or_update_from_tx_hashes_block_mismatch(self):
+        """A tx must not be linked to a stored block with a different hash."""
+        tx_hash = self.send_ether(Account.create().address, 1)
+        block_number = self.ethereum_client.get_transaction(tx_hash)["blockNumber"]
+        stored_block = EthereumBlockFactory(number=block_number, confirmed=True)
+
+        with self.assertRaises(BlockMismatchException):
+            self.index_service.txs_create_or_update_from_tx_hashes([tx_hash])
+
+        self.assertFalse(EthereumTx.objects.filter(tx_hash=tx_hash).exists())
+        # `check_reorgs_task` must validate the stored block again
+        stored_block.refresh_from_db()
+        self.assertFalse(stored_block.confirmed)
+
+    def test_create_or_update_from_tx_hashes_tx_moved_by_reorg(self):
+        """
+        A tx fetched from an orphaned block must be stored under its final block.
+
+        The canonical block with the same number can already be on database, stored by
+        other indexer. If the tx is linked to it, the block that includes the tx is never
+        stored and `check_reorgs_task` cannot detect it, as the stored hash is right.
+        """
+        canonical_tx_hash = self.send_ether(Account.create().address, 1)
+        (canonical_tx,) = self.index_service.txs_create_or_update_from_tx_hashes(
+            [canonical_tx_hash]
+        )
+        canonical_block = canonical_tx.block
+
+        # Tx is mined in a later block, but the node still returns the orphaned one
+        tx_hash = self.send_ether(Account.create().address, 1)
+        final_tx = self.ethereum_client.get_transaction(tx_hash)
+        final_receipt = self.ethereum_client.get_transaction_receipt(tx_hash)
+        orphaned = {
+            "blockHash": HexBytes(fast_keccak_text("orphaned-block")),
+            "blockNumber": canonical_block.number,
+        }
+        orphaned_block = {
+            **self.ethereum_client.get_block(canonical_block.number),
+            "hash": orphaned["blockHash"],
+        }
+        with (
+            mock.patch.object(
+                EthereumClient,
+                "get_transactions",
+                return_value=[{**final_tx, **orphaned}],
+            ),
+            mock.patch.object(
+                EthereumClient,
+                "get_transaction_receipts",
+                return_value=[{**final_receipt, **orphaned}],
+            ),
+            mock.patch.object(
+                EthereumClient, "get_blocks", return_value=[orphaned_block]
+            ),
+            self.assertRaises(BlockMismatchException),
+        ):
+            self.index_service.txs_create_or_update_from_tx_hashes([tx_hash])
+
+        # Next run the node returns the final block
+        self.index_service.txs_create_or_update_from_tx_hashes([tx_hash])
+        ethereum_tx = EthereumTx.objects.get(tx_hash=tx_hash)
+        self.assertEqual(ethereum_tx.block_id, final_tx["blockNumber"])
+        self.assertTrue(
+            EthereumBlock.objects.filter(block_hash=final_tx["blockHash"]).exists()
+        )
 
     @mock.patch.object(
         EthereumClient, "current_block_number", new_callable=PropertyMock
