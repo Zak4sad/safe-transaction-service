@@ -84,6 +84,10 @@ class BlockNotFoundException(IndexingException):
     pass
 
 
+class BlockMismatchException(IndexingException):
+    pass
+
+
 class IndexServiceProvider:
     def __new__(cls):
         if not hasattr(cls, "instance"):
@@ -236,9 +240,47 @@ class IndexService:
 
         return synced
 
+    def _check_stored_block_hashes(self, blocks: list[EthereumBlock]) -> None:
+        """
+        Check that the blocks stored on database have the expected hashes.
+
+        Conflicts are ignored when inserting blocks, so after a reorg a different block with
+        the same number can be stored. As ``EthereumTx`` references the block by number, txs
+        would be linked to a block that does not include them.
+
+        :param blocks:
+        :raises BlockMismatchException: If hashes don't match. Stored blocks are set as not
+            confirmed, so they are checked for reorgs
+        """
+        stored_hashes = dict(
+            EthereumBlock.objects.filter(
+                number__in=[block.number for block in blocks]
+            ).values_list("number", "block_hash")
+        )
+        mismatched = [
+            block
+            for block in blocks
+            if block.number in stored_hashes
+            and HexBytes(stored_hashes[block.number]) != HexBytes(block.block_hash)
+        ]
+        if mismatched:
+            numbers = [block.number for block in mismatched]
+            EthereumBlock.objects.filter(number__in=numbers).update(confirmed=False)
+            raise BlockMismatchException(
+                f"Blocks with numbers={numbers} are stored with a different hash, possible reorg"
+            )
+
     def txs_create_or_update_from_block_hashes(
         self, block_hashes: set[Hash32]
     ) -> tuple[int, dict[Hash32, EthereumBlock]]:
+        """
+        Create the ethereum blocks of the hashes.
+
+        :param block_hashes:
+        :return: Number of blocks inserted and dictionary of blocks by hash
+        :raises BlockNotFoundException: If the node does not return a block
+        :raises BlockMismatchException: If a block with the same number and a different hash is stored
+        """
         block_hashes = list(block_hashes)  # Iterate in a defined order
         blocks = self.ethereum_client.get_blocks(block_hashes)
 
@@ -264,6 +306,7 @@ class IndexService:
         inserted = EthereumBlock.objects.bulk_create_from_generator(
             iter(ethereum_blocks_to_insert), ignore_conflicts=True
         )
+        self._check_stored_block_hashes(ethereum_blocks_to_insert)
         return inserted, {
             HexBytes(ethereum_block.block_hash): ethereum_block
             for ethereum_block in ethereum_blocks_to_insert
